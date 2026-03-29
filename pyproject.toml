@@ -1,0 +1,18 @@
+[project]
+name = "quickstart"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "intel-extension-for-pytorch>=2.8.0",
+    "mojo>=0.26.3.0.dev2026032905",
+    "numpy>=2.0",
+    "rich>=13.0",
+    "scipy>=1.14",
+    "taichi>=1.7.4",
+    "triton-xpu>=3.3.0b1",
+]
+
+[[tool.uv.index]]
+url = "https://whl.modular.com/nightly/simple/"
