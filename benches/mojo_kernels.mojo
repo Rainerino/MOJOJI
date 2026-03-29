@@ -49,10 +49,10 @@ def _make_result(
 # ═══════════════════════════════════════════════════════════════════════════
 def bench_gemm() raises -> PythonObject:
     comptime nelts = simd_byte_width() // 4  # Float32 SIMD width
-    comptime M = 512
-    comptime N = 512
-    comptime K = 512
-    comptime NUM_ITERS = 10
+    comptime M = 2048
+    comptime N = 2048
+    comptime K = 2048
+    comptime NUM_ITERS = 50
 
     var a_data = List[Float32](capacity=M * K)
     a_data.resize(M * K, 0.0)
@@ -116,9 +116,9 @@ def bench_gemm() raises -> PythonObject:
 # ═══════════════════════════════════════════════════════════════════════════
 def bench_softmax() raises -> PythonObject:
     comptime nelts = simd_byte_width() // 4
-    comptime M = 4096
-    comptime N = 4096
-    comptime NUM_ITERS = 10
+    comptime M = 8192
+    comptime N = 8192
+    comptime NUM_ITERS = 50
 
     var x_data = List[Float32](capacity=M * N)
     x_data.resize(M * N, 0.0)
@@ -187,9 +187,9 @@ def bench_softmax() raises -> PythonObject:
 # ═══════════════════════════════════════════════════════════════════════════
 def bench_spmv() raises -> PythonObject:
     comptime N = 100000
-    comptime NNZ_PER_ROW = 100
+    comptime NNZ_PER_ROW = 200
     comptime TOTAL_NNZ = N * NNZ_PER_ROW
-    comptime NUM_ITERS = 10
+    comptime NUM_ITERS = 50
 
     var row_ptr_data = List[Int32](capacity=N + 1)
     row_ptr_data.resize(N + 1, 0)

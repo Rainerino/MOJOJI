@@ -18,6 +18,7 @@ class BenchmarkResult:
     time_us: float  # best time in microseconds
     metric: float  # GFLOPS for GEMM, GB/s for bandwidth tests
     check: float  # correctness checksum (C[0,0] or y[0])
+    vram_mb: float = 0.0  # GPU VRAM usage in MB (0 for CPU-only)
     error: str | None = None  # error message if benchmark failed
 
 

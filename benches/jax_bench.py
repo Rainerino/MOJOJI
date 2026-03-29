@@ -40,6 +40,8 @@ class JAXBench(BenchmarkSuite):
         # Warmup (triggers XLA compilation)
         C = matmul(A_j, B_j).block_until_ready()
 
+        vram_mb = (A_j.nbytes + B_j.nbytes + C.nbytes) / (1024 ** 2)
+
         best = float("inf")
         for _ in range(num_iters):
             t0 = time.perf_counter_ns()
@@ -52,6 +54,7 @@ class JAXBench(BenchmarkSuite):
             time_us=best / 1_000,
             metric=flops / best,
             check=float(C[0, 0]),
+            vram_mb=vram_mb,
         )
 
     # ── 2. Fused Softmax ─────────────────────────────────────────────────
@@ -68,6 +71,8 @@ class JAXBench(BenchmarkSuite):
         # Warmup
         O = fused_softmax(X_j).block_until_ready()
 
+        vram_mb = (X_j.nbytes + O.nbytes) / (1024 ** 2)
+
         best = float("inf")
         for _ in range(num_iters):
             t0 = time.perf_counter_ns()
@@ -80,6 +85,7 @@ class JAXBench(BenchmarkSuite):
             time_us=best / 1_000,
             metric=bytes_moved / best,
             check=float(O[0, 0]),
+            vram_mb=vram_mb,
         )
 
     # ── 3. Sparse MatVec (CSR) ───────────────────────────────────────────
@@ -104,6 +110,8 @@ class JAXBench(BenchmarkSuite):
         # Warmup
         y = spmv_fn(sp, x_j).block_until_ready()
 
+        vram_mb = (sp.data.nbytes + sp.indices.nbytes + x_j.nbytes + y.nbytes) / (1024 ** 2)
+
         best = float("inf")
         for _ in range(num_iters):
             t0 = time.perf_counter_ns()
@@ -116,4 +124,5 @@ class JAXBench(BenchmarkSuite):
             time_us=best / 1_000,
             metric=bytes_moved / best,
             check=float(y[0]),
+            vram_mb=vram_mb,
         )

@@ -26,14 +26,15 @@ class NumbaBench(BenchmarkSuite):
     def gemm(self, A, B, M, N, K, num_iters) -> BenchmarkResult:
         flops = 2.0 * M * N * K
 
+        # Use ikj loop order for cache-friendly access to B rows,
+        # and parallelize outer loop across cores
         @numba.njit(parallel=True, fastmath=True)
         def matmul(A, B, C):
             for i in numba.prange(A.shape[0]):
-                for j in range(B.shape[1]):
-                    acc = np.float32(0.0)
-                    for k in range(A.shape[1]):
-                        acc += A[i, k] * B[k, j]
-                    C[i, j] = acc
+                for k in range(A.shape[1]):
+                    a_ik = A[i, k]
+                    for j in range(B.shape[1]):
+                        C[i, j] += a_ik * B[k, j]
 
         C_out = np.zeros((M, N), dtype=np.float32)
 

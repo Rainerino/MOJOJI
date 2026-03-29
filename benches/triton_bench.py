@@ -184,6 +184,8 @@ class TritonBench(BenchmarkSuite):
             restore()
 
         # Benchmark
+        vram_mb = (A_t.nbytes + B_t.nbytes + C_t.nbytes) / (1024 ** 2)
+
         best = float("inf")
         for _ in range(num_iters):
             C_t.zero_()
@@ -205,6 +207,7 @@ class TritonBench(BenchmarkSuite):
             time_us=best / 1_000,
             metric=flops / best,
             check=float(C_t[0, 0].cpu()),
+            vram_mb=vram_mb,
         )
 
     # ── 2. Fused Softmax ─────────────────────────────────────────────────
@@ -228,6 +231,8 @@ class TritonBench(BenchmarkSuite):
         finally:
             restore()
 
+        vram_mb = (X_t.nbytes + O_t.nbytes) / (1024 ** 2)
+
         best = float("inf")
         for _ in range(num_iters):
             t0 = time.perf_counter_ns()
@@ -243,6 +248,7 @@ class TritonBench(BenchmarkSuite):
             time_us=best / 1_000,
             metric=bytes_moved / best,
             check=float(O_t[0, 0].cpu()),
+            vram_mb=vram_mb,
         )
 
     # ── 3. Sparse MatVec (CSR) ───────────────────────────────────────────
@@ -269,6 +275,8 @@ class TritonBench(BenchmarkSuite):
         finally:
             restore()
 
+        vram_mb = (row_ptr_t.nbytes + col_idx_t.nbytes + vals_t.nbytes + x_t.nbytes + y_t.nbytes) / (1024 ** 2)
+
         best = float("inf")
         for _ in range(num_iters):
             t0 = time.perf_counter_ns()
@@ -284,4 +292,5 @@ class TritonBench(BenchmarkSuite):
             time_us=best / 1_000,
             metric=bytes_moved / best,
             check=float(y_t[0].cpu()),
+            vram_mb=vram_mb,
         )

@@ -16,11 +16,12 @@ import os
 import platform
 import sys
 
-import numpy as np
-
+# Prevent JAX from pre-allocating all GPU memory (lets other frameworks use it)
+os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 # Suppress Taichi's startup banner before importing it
 os.environ["TI_LOG_LEVEL"] = "error"
 
+import numpy as np
 from rich.console import Console
 from rich.panel import Panel
 from rich.rule import Rule
@@ -30,7 +31,8 @@ from rich.text import Text
 from benches import (
     BenchmarkResult,
     JAXBench,
-    MojoBench,
+    MojoCPUBench,
+    MojoGPUBench,
     NumbaBench,
     NumPyBench,
     TaichiBench,
@@ -38,7 +40,8 @@ from benches import (
 )
 
 console = Console()
-NUM_ITERS = 10
+NUM_ITERS = 50
+NUM_ROUNDS = 3
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -71,37 +74,32 @@ def _detect_hardware() -> str:
 # ═══════════════════════════════════════════════════════════════════════════
 # Test data (deterministic, shared across all frameworks)
 # ═══════════════════════════════════════════════════════════════════════════
-GEMM_M, GEMM_N, GEMM_K = 512, 512, 512
+GEMM_M, GEMM_N, GEMM_K = 2048, 2048, 2048
 GEMM_FLOPS = 2.0 * GEMM_M * GEMM_N * GEMM_K
 
-A_gemm = np.zeros((GEMM_M, GEMM_K), dtype=np.float32)
-B_gemm = np.zeros((GEMM_K, GEMM_N), dtype=np.float32)
-for _i in range(GEMM_M):
-    for _j in range(GEMM_K):
-        A_gemm[_i, _j] = ((_i + _j) % 7) * 0.1
-for _i in range(GEMM_K):
-    for _j in range(GEMM_N):
-        B_gemm[_i, _j] = ((_i * 2 + _j) % 5) * 0.1
+_i = np.arange(GEMM_M)[:, None]
+_j = np.arange(GEMM_K)[None, :]
+A_gemm = ((_i + _j) % 7).astype(np.float32) * 0.1
 
-SM_M, SM_N = 4096, 4096
-X_sm = np.zeros((SM_M, SM_N), dtype=np.float32)
-for _i in range(SM_M):
-    for _j in range(SM_N):
-        X_sm[_i, _j] = ((_i * 7 + _j * 3) % 100 - 50) * 0.01
+_i = np.arange(GEMM_K)[:, None]
+_j = np.arange(GEMM_N)[None, :]
+B_gemm = ((_i * 2 + _j) % 5).astype(np.float32) * 0.1
+
+SM_M, SM_N = 8192, 8192
+_i = np.arange(SM_M)[:, None]
+_j = np.arange(SM_N)[None, :]
+X_sm = ((_i * 7 + _j * 3) % 100 - 50).astype(np.float32) * 0.01
 
 SP_N = 100_000
-SP_NNZ_PER_ROW = 100
+SP_NNZ_PER_ROW = 200
 SP_TOTAL_NNZ = SP_N * SP_NNZ_PER_ROW
-sp_row_ptr = np.zeros(SP_N + 1, dtype=np.int32)
-sp_col_idx = np.zeros(SP_TOTAL_NNZ, dtype=np.int32)
-sp_values = np.zeros(SP_TOTAL_NNZ, dtype=np.float32)
-for _i in range(SP_N):
-    sp_row_ptr[_i] = _i * SP_NNZ_PER_ROW
-    for _j in range(SP_NNZ_PER_ROW):
-        sp_col_idx[_i * SP_NNZ_PER_ROW + _j] = (_i * 7 + _j * (SP_N // SP_NNZ_PER_ROW)) % SP_N
-        sp_values[_i * SP_NNZ_PER_ROW + _j] = ((_i + _j) % 5 + 1) * 0.1
-sp_row_ptr[SP_N] = SP_TOTAL_NNZ
-sp_x = np.array([(i % 10 + 1) * 0.1 for i in range(SP_N)], dtype=np.float32)
+sp_row_ptr = (np.arange(SP_N + 1, dtype=np.int64) * SP_NNZ_PER_ROW).astype(np.int32)
+_i_sp = np.repeat(np.arange(SP_N), SP_NNZ_PER_ROW)
+_j_sp = np.tile(np.arange(SP_NNZ_PER_ROW), SP_N)
+sp_col_idx = ((_i_sp * 7 + _j_sp * (SP_N // SP_NNZ_PER_ROW)) % SP_N).astype(np.int32)
+sp_values = (((_i_sp + _j_sp) % 5 + 1) * 0.1).astype(np.float32)
+sp_x = ((np.arange(SP_N) % 10 + 1) * 0.1).astype(np.float32)
+del _i, _j, _i_sp, _j_sp
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -113,6 +111,7 @@ def _show_results(title: str, results: list[BenchmarkResult], metric_unit: str):
     table.add_column("Device", min_width=18)
     table.add_column("Time", justify="right", min_width=12)
     table.add_column(metric_unit, justify="right", min_width=10)
+    table.add_column("VRAM", justify="right", min_width=10)
     table.add_column("vs NumPy", justify="right", min_width=10)
     table.add_column("Check", justify="right", min_width=12)
 
@@ -129,6 +128,7 @@ def _show_results(title: str, results: list[BenchmarkResult], metric_unit: str):
         time_str = f"{r.time_us:,.0f} us"
         metric_str = f"{r.metric:.2f}"
         speedup_str = f"{speedup:.2f}x"
+        vram_str = f"{r.vram_mb:.1f} MB" if r.vram_mb > 0 else "—"
         style = "bold green" if r is fastest else ""
 
         table.add_row(
@@ -136,6 +136,7 @@ def _show_results(title: str, results: list[BenchmarkResult], metric_unit: str):
             Text(r.device, style=style),
             Text(time_str, style=style),
             Text(metric_str, style=style),
+            Text(vram_str, style=style),
             Text(speedup_str, style=style),
             f"{r.check:.4f}",
         )
@@ -152,7 +153,7 @@ def main():
         Panel(
             "[bold]Compute Benchmark Suite[/]\n"
             "[dim]GEMM | Fused Softmax | Sparse MatVec[/]\n"
-            f"[dim]Best of {NUM_ITERS} iterations per test[/]\n"
+            f"[dim]Best of {NUM_ITERS} iters x {NUM_ROUNDS} rounds per test[/]\n"
             f"\n[dim]{hw_info}[/]",
             title="benchmark suite",
             border_style="bright_blue",
@@ -164,44 +165,52 @@ def main():
         NumbaBench(),
         JAXBench(),
         TaichiBench(),
-        MojoBench(),
+        MojoCPUBench(),
+        MojoGPUBench(),
         TritonBench(),
     ]
     colors = {
         "NumPy": "cyan", "Numba": "blue", "JAX": "red",
-        "Taichi": "green", "Mojo": "magenta", "Triton": "yellow",
+        "Taichi": "green", "Mojo CPU": "magenta", "Mojo GPU": "bright_magenta",
+        "Triton": "yellow",
     }
 
     def _run_bench(label, bench_fn):
-        results = []
-        for suite in suites:
-            color = colors.get(suite.name, "white")
-            console.print(f"  [{color}]{suite.name}[/] ...", end=" ")
-            sys.stdout.flush()
-            try:
-                # Suppress any C++ runtime stdout noise (e.g. Taichi "Starting on arch")
-                old_stdout = os.dup(1)
-                devnull = os.open(os.devnull, os.O_WRONLY)
-                os.dup2(devnull, 1)
-                os.close(devnull)
+        """Run all suites for NUM_ROUNDS rounds, keeping the best result per suite."""
+        best_results: dict[str, BenchmarkResult] = {}
+        for round_idx in range(NUM_ROUNDS):
+            console.print(f"  [dim]Round {round_idx + 1}/{NUM_ROUNDS}[/]")
+            for suite in suites:
+                color = colors.get(suite.name, "white")
+                console.print(f"    [{color}]{suite.name}[/] ...", end=" ")
+                sys.stdout.flush()
                 try:
-                    r = bench_fn(suite)
-                finally:
-                    os.dup2(old_stdout, 1)
-                    os.close(old_stdout)
-                if r is None:
-                    console.print("[dim]skipped[/]")
-                    continue
-                results.append(r)
-                console.print(f"[green]{r.time_us:,.0f} us[/]")
-            except Exception as e:
-                console.print(f"[red]{e}[/]")
-        return results
+                    # Suppress any C++ runtime stdout noise
+                    old_stdout = os.dup(1)
+                    devnull = os.open(os.devnull, os.O_WRONLY)
+                    os.dup2(devnull, 1)
+                    os.close(devnull)
+                    try:
+                        r = bench_fn(suite)
+                    finally:
+                        os.dup2(old_stdout, 1)
+                        os.close(old_stdout)
+                    if r is None:
+                        console.print("[dim]skipped[/]")
+                        continue
+                    # Keep the fastest result across rounds
+                    prev = best_results.get(suite.name)
+                    if prev is None or r.time_us < prev.time_us:
+                        best_results[suite.name] = r
+                    console.print(f"[green]{r.time_us:,.0f} us[/]")
+                except Exception as e:
+                    console.print(f"[red]{e}[/]")
+        return list(best_results.values())
 
     # ── 1. Dense GEMM ────────────────────────────────────────────────────
     console.print(Rule(
         f"[bold]1. Dense GEMM[/]  [dim]({GEMM_M}x{GEMM_K}) @ ({GEMM_K}x{GEMM_N}), "
-        f"float32, {GEMM_FLOPS/1e6:.0f}M FLOPs[/]",
+        f"float32, {GEMM_FLOPS/1e9:.1f}G FLOPs[/]",
         style="cyan",
     ))
     gemm_results = _run_bench(
@@ -234,6 +243,71 @@ def main():
         lambda s: s.spmv(sp_row_ptr, sp_col_idx, sp_values, sp_x, SP_N, SP_TOTAL_NNZ, NUM_ITERS),
     )
     _show_results("Sparse MatVec — Scattered Memory Access", sp_results, "GB/s")
+
+    # ── Cross-framework result validation ────────────────────────────────
+    console.print()
+    console.print(Rule("[bold]Result Validation[/]", style="bright_blue"))
+    all_benchmarks = [
+        ("Dense GEMM", gemm_results),
+        ("Fused Softmax", sm_results),
+        ("Sparse MatVec", sp_results),
+    ]
+
+    all_valid = True
+    for bench_name, results in all_benchmarks:
+        valid = [r for r in results if r.time_us > 0 and r.error is None]
+        if len(valid) < 2:
+            continue
+
+        ref = valid[0]
+        table = Table(
+            title=f"{bench_name} — Check Values",
+            show_lines=False,
+            title_style="bold",
+        )
+        table.add_column("Framework", style="bold", min_width=14)
+        table.add_column("Check Value", justify="right", min_width=14)
+        table.add_column("Diff vs Ref", justify="right", min_width=12)
+        table.add_column("Status", justify="center", min_width=8)
+
+        for r in valid:
+            diff = abs(r.check - ref.check)
+            ref_abs = abs(ref.check)
+            if ref_abs > 1e-6:
+                rel_err = diff / ref_abs
+                ok = rel_err <= 0.01
+                diff_str = f"{rel_err:.6f} rel"
+            else:
+                ok = diff <= 1e-4
+                diff_str = f"{diff:.2e} abs"
+
+            if r is ref:
+                diff_str = "(reference)"
+                status = "[bold green]PASS[/]"
+            elif ok:
+                status = "[bold green]PASS[/]"
+            else:
+                status = "[bold red]FAIL[/]"
+                all_valid = False
+
+            table.add_row(r.framework, f"{r.check:.6f}", diff_str, status)
+
+        console.print(table)
+
+    if all_valid:
+        console.print(
+            Panel(
+                "[bold green]All frameworks produce matching results (< 1% relative error)[/]",
+                border_style="green",
+            )
+        )
+    else:
+        console.print(
+            Panel(
+                "[bold red]Some frameworks produced mismatching results![/]",
+                border_style="red",
+            )
+        )
 
     # ── Philosophy ───────────────────────────────────────────────────────
     console.print()
