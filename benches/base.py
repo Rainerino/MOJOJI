@@ -99,3 +99,105 @@ class BenchmarkSuite(ABC):
             BenchmarkResult with metric = GB/s effective bandwidth
         """
         ...
+
+    # ── LLM-specific benchmarks (optional — default returns None) ─────
+
+    def flash_attention(
+        self, Q, K, V, batch: int, heads: int, seq_len: int, head_dim: int,
+        num_iters: int,
+    ) -> BenchmarkResult | None:
+        """
+        Fused scaled dot-product attention (FlashAttention forward).
+
+        Computes softmax(Q @ K^T / sqrt(d)) @ V without materializing the
+        full N×N attention matrix, using tiling to keep intermediates in SRAM.
+
+        Args:
+            Q, K, V: float32 tensors of shape (batch, heads, seq_len, head_dim)
+            num_iters: timing iterations
+
+        Returns:
+            BenchmarkResult with metric = GFLOPS
+        """
+        return None
+
+    def paged_attention(
+        self, Q, K_cache, V_cache, page_table,
+        num_seqs: int, heads: int, context_len: int, head_dim: int,
+        page_size: int, num_iters: int,
+    ) -> BenchmarkResult | None:
+        """
+        Paged KV-cache attention decode step.
+
+        Keys/Values are stored in non-contiguous pages to prevent memory
+        fragmentation. Tests scattered memory gather and coalescing.
+
+        Args:
+            Q:          (num_seqs, heads, head_dim) float32 — single-token queries
+            K_cache:    (total_pages, page_size, heads, head_dim) float32
+            V_cache:    (total_pages, page_size, heads, head_dim) float32
+            page_table: (num_seqs, pages_per_seq) int32
+            num_iters:  timing iterations
+
+        Returns:
+            BenchmarkResult with metric = GB/s
+        """
+        return None
+
+    def rmsnorm(
+        self, X, weight, M: int, N: int, num_iters: int,
+    ) -> BenchmarkResult | None:
+        """
+        RMSNorm: out = x / sqrt(mean(x^2) + eps) * weight
+
+        Tests fused reduction + normalization across the hidden dimension.
+
+        Args:
+            X:      (M, N) float32 input
+            weight: (N,) float32 learnable scale
+            num_iters: timing iterations
+
+        Returns:
+            BenchmarkResult with metric = GB/s
+        """
+        return None
+
+    def swiglu(
+        self, gate, up, M: int, N: int, num_iters: int,
+    ) -> BenchmarkResult | None:
+        """
+        SwiGLU activation: out = SiLU(gate) * up = (gate * sigmoid(gate)) * up
+
+        The standard activation in LLaMA-style models. Tests fused
+        element-wise compute and register usage.
+
+        Args:
+            gate: (M, N) float32
+            up:   (M, N) float32
+            num_iters: timing iterations
+
+        Returns:
+            BenchmarkResult with metric = GB/s
+        """
+        return None
+
+    def conv2d_bias_relu(
+        self, X, W, bias, batch: int, in_ch: int, out_ch: int,
+        H: int, W_dim: int, kH: int, kW: int, num_iters: int,
+    ) -> BenchmarkResult | None:
+        """
+        Conv2D + Bias + ReLU with fused epilogue.
+
+        The classic CNN benchmark: fusing bias addition and ReLU directly
+        into the convolution kernel epilogue.
+
+        Args:
+            X:    (batch, in_ch, H, W_dim) float32 input
+            W:    (out_ch, in_ch, kH, kW) float32 filters
+            bias: (out_ch,) float32
+            num_iters: timing iterations
+
+        Returns:
+            BenchmarkResult with metric = GFLOPS
+        """
+        return None

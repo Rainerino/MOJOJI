@@ -5,6 +5,8 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "dpctl>=0.18",
+    "dpnp>=0.16",
     "jax[cuda12]>=0.6",
     "mojo>=0.26.3.0.dev2026032905",
     "numba>=0.61",
@@ -14,6 +16,7 @@ dependencies = [
     "taichi>=1.7.4",
     "torch>=2.7",
     "triton>=3.3",
+    "warp-lang>=1.5",
 ]
 
 [[tool.uv.index]]

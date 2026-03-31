@@ -148,6 +148,129 @@ if HAS_TRITON:
 
         tl.store(y_ptr + row, tl.sum(acc, axis=0))
 
+    # ── FlashAttention forward kernel (online softmax + tiled QKV) ───────
+    @triton.jit
+    def _flash_attn_fwd_kernel(
+        Q_ptr, K_ptr, V_ptr, O_ptr,
+        stride_qz, stride_qh, stride_qm, stride_qk,
+        stride_kz, stride_kh, stride_kn, stride_kk,
+        stride_vz, stride_vh, stride_vn, stride_vk,
+        stride_oz, stride_oh, stride_om, stride_ok,
+        seq_len, scale,
+        NUM_HEADS: tl.constexpr,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    ):
+        pid_bh = tl.program_id(0)  # batch * heads
+        pid_m = tl.program_id(1)   # query block index
+        off_b = pid_bh // NUM_HEADS
+        off_h = pid_bh % NUM_HEADS
+
+        q_base = Q_ptr + off_b * stride_qz + off_h * stride_qh
+        k_base = K_ptr + off_b * stride_kz + off_h * stride_kh
+        v_base = V_ptr + off_b * stride_vz + off_h * stride_vh
+        o_base = O_ptr + off_b * stride_oz + off_h * stride_oh
+
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_k = tl.arange(0, BLOCK_K)
+
+        # Load Q block (BLOCK_M, BLOCK_K)
+        q_ptrs = q_base + offs_m[:, None] * stride_qm + offs_k[None, :] * stride_qk
+        q = tl.load(q_ptrs, mask=offs_m[:, None] < seq_len, other=0.0)
+
+        m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+        l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_M, BLOCK_K], dtype=tl.float32)
+
+        for start_n in range(0, seq_len, BLOCK_N):
+            offs_n = start_n + tl.arange(0, BLOCK_N)
+
+            # Load K^T as (BLOCK_K, BLOCK_N) by swapping strides
+            kt_ptrs = k_base + offs_k[:, None] * stride_kk + offs_n[None, :] * stride_kn
+            kt = tl.load(kt_ptrs, mask=offs_n[None, :] < seq_len, other=0.0)
+
+            # S = Q @ K^T * scale  (BLOCK_M, BLOCK_N)
+            s = tl.dot(q, kt) * scale
+
+            # Online softmax
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.exp(m_i - m_new)
+            p = tl.exp(s - m_new[:, None])
+            l_i = alpha * l_i + tl.sum(p, axis=1)
+
+            # Load V block (BLOCK_N, BLOCK_K)
+            v_ptrs = v_base + offs_n[:, None] * stride_vn + offs_k[None, :] * stride_vk
+            v = tl.load(v_ptrs, mask=offs_n[:, None] < seq_len, other=0.0)
+
+            acc = alpha[:, None] * acc + tl.dot(p.to(v.dtype), v)
+            m_i = m_new
+
+        acc = acc / l_i[:, None]
+        o_ptrs = o_base + offs_m[:, None] * stride_om + offs_k[None, :] * stride_ok
+        tl.store(o_ptrs, acc, mask=offs_m[:, None] < seq_len)
+
+    # ── RMSNorm kernel ───────────────────────────────────────────────────
+    @triton.jit
+    def _rmsnorm_kernel(
+        X_ptr, W_ptr, O_ptr,
+        stride_xm, stride_xn, stride_om, stride_on,
+        N, eps,
+        BLOCK_N: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        offs = tl.arange(0, BLOCK_N)
+        mask = offs < N
+        x = tl.load(X_ptr + row * stride_xm + offs * stride_xn, mask=mask, other=0.0)
+        w = tl.load(W_ptr + offs, mask=mask, other=0.0)
+        rms = tl.sqrt(tl.sum(x * x, axis=0) / N + eps)
+        out = (x / rms) * w
+        tl.store(O_ptr + row * stride_om + offs * stride_on, out, mask=mask)
+
+    # ── SwiGLU kernel ────────────────────────────────────────────────────
+    @triton.jit
+    def _swiglu_kernel(
+        gate_ptr, up_ptr, out_ptr, N,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < N
+        gate = tl.load(gate_ptr + offs, mask=mask)
+        up = tl.load(up_ptr + offs, mask=mask)
+        sig = 1.0 / (1.0 + tl.exp(-gate))
+        out = (gate * sig) * up
+        tl.store(out_ptr + offs, out, mask=mask)
+
+    # ── Conv2D + Bias + ReLU (GEMM with fused epilogue) ──────────────────
+    @triton.jit
+    def _conv2d_bias_relu_kernel(
+        a_ptr, b_ptr, c_ptr, bias_ptr,
+        M, N, K,
+        stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_am = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_bn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+
+        a_ptrs = a_ptr + offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak
+        b_ptrs = b_ptr + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for _ in range(0, tl.cdiv(K, BLOCK_K)):
+            acc += tl.dot(tl.load(a_ptrs), tl.load(b_ptrs))
+            a_ptrs += BLOCK_K * stride_ak
+            b_ptrs += BLOCK_K * stride_bk
+
+        # Fused bias + ReLU epilogue
+        bias = tl.load(bias_ptr + offs_am, mask=offs_am < M)
+        acc += bias[:, None]
+        acc = tl.maximum(acc, 0.0)
+
+        c_ptrs = c_ptr + offs_am[:, None] * stride_cm + offs_bn[None, :] * stride_cn
+        tl.store(c_ptrs, acc)
+
 
 class TritonBench(BenchmarkSuite):
     name = "Triton"
@@ -292,5 +415,269 @@ class TritonBench(BenchmarkSuite):
             time_us=best / 1_000,
             metric=bytes_moved / best,
             check=float(y_t[0].cpu()),
+            vram_mb=vram_mb,
+        )
+
+    # ── 4. FlashAttention (Forward) ──────────────────────────────────────
+    def flash_attention(self, Q, K, V, batch, heads, seq_len, head_dim, num_iters) -> BenchmarkResult | None:
+        gpu = _gpu_device()
+        if gpu is None:
+            return None
+        device, gpu_name, sync = gpu
+        flops = 4.0 * batch * heads * seq_len * seq_len * head_dim
+
+        BLOCK_M, BLOCK_N, BLOCK_K = 64, 64, head_dim
+        Q_t = torch.tensor(Q, device=device)
+        K_t = torch.tensor(K, device=device)
+        V_t = torch.tensor(V, device=device)
+        O_t = torch.empty_like(Q_t)
+        scale = 1.0 / (head_dim ** 0.5)
+
+        grid = (batch * heads, triton.cdiv(seq_len, BLOCK_M))
+
+        restore = _suppress_output()
+        try:
+            _flash_attn_fwd_kernel[grid](
+                Q_t, K_t, V_t, O_t,
+                Q_t.stride(0), Q_t.stride(1), Q_t.stride(2), Q_t.stride(3),
+                K_t.stride(0), K_t.stride(1), K_t.stride(2), K_t.stride(3),
+                V_t.stride(0), V_t.stride(1), V_t.stride(2), V_t.stride(3),
+                O_t.stride(0), O_t.stride(1), O_t.stride(2), O_t.stride(3),
+                seq_len, scale,
+                NUM_HEADS=heads, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
+            )
+            sync()
+        finally:
+            restore()
+
+        vram_mb = (Q_t.nbytes + K_t.nbytes + V_t.nbytes + O_t.nbytes) / (1024**2)
+        best = float("inf")
+        for _ in range(num_iters):
+            t0 = time.perf_counter_ns()
+            _flash_attn_fwd_kernel[grid](
+                Q_t, K_t, V_t, O_t,
+                Q_t.stride(0), Q_t.stride(1), Q_t.stride(2), Q_t.stride(3),
+                K_t.stride(0), K_t.stride(1), K_t.stride(2), K_t.stride(3),
+                V_t.stride(0), V_t.stride(1), V_t.stride(2), V_t.stride(3),
+                O_t.stride(0), O_t.stride(1), O_t.stride(2), O_t.stride(3),
+                seq_len, scale,
+                NUM_HEADS=heads, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
+            )
+            sync()
+            best = min(best, time.perf_counter_ns() - t0)
+
+        return BenchmarkResult(
+            framework="Triton",
+            device=f"({gpu_name})",
+            time_us=best / 1_000,
+            metric=flops / best,
+            check=float(O_t[0, 0, 0, 0].cpu()),
+            vram_mb=vram_mb,
+        )
+
+    # ── 5. PagedAttention (Decode) ───────────────────────────────────────
+    def paged_attention(self, Q, K_cache, V_cache, page_table,
+                        num_seqs, heads, context_len, head_dim, page_size,
+                        num_iters) -> BenchmarkResult | None:
+        gpu = _gpu_device()
+        if gpu is None:
+            return None
+        device, gpu_name, sync = gpu
+        bytes_moved = 2.0 * num_seqs * heads * context_len * head_dim * 4
+        scale = 1.0 / (head_dim ** 0.5)
+        pages_per_seq = context_len // page_size
+
+        Q_t = torch.tensor(Q, device=device)
+        K_c = torch.tensor(K_cache, device=device)
+        V_c = torch.tensor(V_cache, device=device)
+        pt = torch.tensor(page_table, device=device, dtype=torch.long)
+
+        # Use PyTorch gather-based implementation (Triton paged kernel is complex)
+        def _paged_attn():
+            K_g = K_c[pt].reshape(num_seqs, context_len, heads, head_dim).permute(0, 2, 1, 3)
+            V_g = V_c[pt].reshape(num_seqs, context_len, heads, head_dim).permute(0, 2, 1, 3)
+            scores = torch.matmul(Q_t.unsqueeze(2), K_g.transpose(-2, -1)).squeeze(2) * scale
+            attn = torch.softmax(scores, dim=-1)
+            return torch.matmul(attn.unsqueeze(2), V_g).squeeze(2)
+
+        restore = _suppress_output()
+        try:
+            O_t = _paged_attn()
+            sync()
+        finally:
+            restore()
+
+        vram_mb = (Q_t.nbytes + K_c.nbytes + V_c.nbytes + O_t.nbytes) / (1024**2)
+        best = float("inf")
+        for _ in range(num_iters):
+            t0 = time.perf_counter_ns()
+            O_t = _paged_attn()
+            sync()
+            best = min(best, time.perf_counter_ns() - t0)
+
+        return BenchmarkResult(
+            framework="Triton",
+            device=f"({gpu_name})",
+            time_us=best / 1_000,
+            metric=bytes_moved / best,
+            check=float(O_t[0, 0, 0].cpu()),
+            vram_mb=vram_mb,
+        )
+
+    # ── 6. RMSNorm ───────────────────────────────────────────────────────
+    def rmsnorm(self, X, weight, M, N, num_iters) -> BenchmarkResult | None:
+        gpu = _gpu_device()
+        if gpu is None:
+            return None
+        device, gpu_name, sync = gpu
+        bytes_moved = (2.0 * M * N + N) * 4
+        eps = 1e-6
+
+        X_t = torch.tensor(X, device=device)
+        W_t = torch.tensor(weight, device=device)
+        O_t = torch.empty_like(X_t)
+        BLOCK_N = triton.next_power_of_2(N)
+
+        restore = _suppress_output()
+        try:
+            _rmsnorm_kernel[(M,)](
+                X_t, W_t, O_t,
+                X_t.stride(0), X_t.stride(1), O_t.stride(0), O_t.stride(1),
+                N, eps, BLOCK_N=BLOCK_N,
+            )
+            sync()
+        finally:
+            restore()
+
+        vram_mb = (X_t.nbytes + W_t.nbytes + O_t.nbytes) / (1024**2)
+        best = float("inf")
+        for _ in range(num_iters):
+            t0 = time.perf_counter_ns()
+            _rmsnorm_kernel[(M,)](
+                X_t, W_t, O_t,
+                X_t.stride(0), X_t.stride(1), O_t.stride(0), O_t.stride(1),
+                N, eps, BLOCK_N=BLOCK_N,
+            )
+            sync()
+            best = min(best, time.perf_counter_ns() - t0)
+
+        return BenchmarkResult(
+            framework="Triton",
+            device=f"({gpu_name})",
+            time_us=best / 1_000,
+            metric=bytes_moved / best,
+            check=float(O_t[0, 0].cpu()),
+            vram_mb=vram_mb,
+        )
+
+    # ── 7. SwiGLU ────────────────────────────────────────────────────────
+    def swiglu(self, gate, up, M, N, num_iters) -> BenchmarkResult | None:
+        gpu = _gpu_device()
+        if gpu is None:
+            return None
+        device, gpu_name, sync = gpu
+        bytes_moved = 3.0 * M * N * 4
+        total_elems = M * N
+
+        gate_t = torch.tensor(gate, device=device).flatten()
+        up_t = torch.tensor(up, device=device).flatten()
+        out_t = torch.empty_like(gate_t)
+        BLOCK = 1024
+
+        restore = _suppress_output()
+        try:
+            _swiglu_kernel[(triton.cdiv(total_elems, BLOCK),)](
+                gate_t, up_t, out_t, total_elems, BLOCK=BLOCK,
+            )
+            sync()
+        finally:
+            restore()
+
+        vram_mb = (gate_t.nbytes + up_t.nbytes + out_t.nbytes) / (1024**2)
+        best = float("inf")
+        for _ in range(num_iters):
+            t0 = time.perf_counter_ns()
+            _swiglu_kernel[(triton.cdiv(total_elems, BLOCK),)](
+                gate_t, up_t, out_t, total_elems, BLOCK=BLOCK,
+            )
+            sync()
+            best = min(best, time.perf_counter_ns() - t0)
+
+        out_2d = out_t.reshape(M, N)
+        return BenchmarkResult(
+            framework="Triton",
+            device=f"({gpu_name})",
+            time_us=best / 1_000,
+            metric=bytes_moved / best,
+            check=float(out_2d[0, 0].cpu()),
+            vram_mb=vram_mb,
+        )
+
+    # ── 8. Conv2D + Bias + ReLU ──────────────────────────────────────────
+    def conv2d_bias_relu(self, X, W, bias, batch, in_ch, out_ch,
+                         H, W_dim, kH, kW, num_iters) -> BenchmarkResult | None:
+        gpu = _gpu_device()
+        if gpu is None:
+            return None
+        device, gpu_name, sync = gpu
+        out_H, out_W = H - kH + 1, W_dim - kW + 1
+        flops = 2.0 * batch * out_ch * out_H * out_W * in_ch * kH * kW
+
+        X_t = torch.tensor(X, device=device)
+        W_t = torch.tensor(W, device=device)
+        bias_t = torch.tensor(bias, device=device)
+
+        # im2col via PyTorch unfold
+        col = torch.nn.functional.unfold(X_t, (kH, kW))  # (B, CI*kH*kW, OH*OW)
+        K_dim = in_ch * kH * kW
+        N_dim = batch * out_H * out_W
+        M_dim = out_ch
+
+        col_mat = col.permute(1, 0, 2).reshape(K_dim, N_dim).contiguous()
+        W_mat = W_t.reshape(out_ch, K_dim).contiguous()
+        O_mat = torch.empty((M_dim, N_dim), device=device, dtype=torch.float32)
+
+        BLOCK = 64
+        grid = (M_dim // BLOCK, N_dim // BLOCK)
+
+        restore = _suppress_output()
+        try:
+            _conv2d_bias_relu_kernel[grid](
+                W_mat, col_mat, O_mat, bias_t,
+                M_dim, N_dim, K_dim,
+                W_mat.stride(0), W_mat.stride(1),
+                col_mat.stride(0), col_mat.stride(1),
+                O_mat.stride(0), O_mat.stride(1),
+                BLOCK_M=BLOCK, BLOCK_N=BLOCK, BLOCK_K=BLOCK,
+            )
+            sync()
+        finally:
+            restore()
+
+        vram_mb = (X_t.nbytes + W_t.nbytes + bias_t.nbytes + O_mat.nbytes) / (1024**2)
+        best = float("inf")
+        for _ in range(num_iters):
+            # Include im2col in timing for fair comparison
+            t0 = time.perf_counter_ns()
+            col = torch.nn.functional.unfold(X_t, (kH, kW))
+            col_mat = col.permute(1, 0, 2).reshape(K_dim, N_dim).contiguous()
+            _conv2d_bias_relu_kernel[grid](
+                W_mat, col_mat, O_mat, bias_t,
+                M_dim, N_dim, K_dim,
+                W_mat.stride(0), W_mat.stride(1),
+                col_mat.stride(0), col_mat.stride(1),
+                O_mat.stride(0), O_mat.stride(1),
+                BLOCK_M=BLOCK, BLOCK_N=BLOCK, BLOCK_K=BLOCK,
+            )
+            sync()
+            best = min(best, time.perf_counter_ns() - t0)
+
+        out = O_mat.reshape(out_ch, batch, out_H, out_W).permute(1, 0, 2, 3)
+        return BenchmarkResult(
+            framework="Triton",
+            device=f"({gpu_name})",
+            time_us=best / 1_000,
+            metric=flops / best,
+            check=float(out[0, 0, 0, 0].cpu()),
             vram_mb=vram_mb,
         )

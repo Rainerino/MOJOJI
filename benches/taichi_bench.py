@@ -153,8 +153,9 @@ class TaichiBench(BenchmarkSuite):
                     O[i, j] = e
                     row_sum += e
 
+                inv_row_sum = 1.0 / row_sum
                 for j in range(X.shape[1]):
-                    O[i, j] = O[i, j] / row_sum
+                    O[i, j] = O[i, j] * inv_row_sum
 
         # Device-resident ndarrays
         X_dev = ti.ndarray(dtype=ti.f32, shape=(M, N))

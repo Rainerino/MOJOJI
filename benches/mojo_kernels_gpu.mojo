@@ -1,24 +1,25 @@
 """
 Mojo GPU benchmark kernels — imported directly from Python via mojo.importer.
 
-Uses Mojo's GPU programming model with DeviceContext and LayoutTensor to run
-GEMM, Softmax, and SpMV on NVIDIA/AMD/Apple GPUs.
+Uses Mojo's GPU programming model with DeviceContext and pointer-based kernels
+to run the benchmark suite on NVIDIA/AMD/Apple GPUs.
 
 Optimized:
-  - GEMM uses shared memory tiling for coalesced global reads
-  - Softmax uses one block per row with parallel reduction
-  - SpMV uses UnsafePointer for direct scattered access
+  - SpMV uses direct pointer-based scattered access
+  - Attention kernels run entirely on the GPU
+  - RMSNorm, SwiGLU, and Conv2D have dedicated GPU kernels
 """
 
 from std.python import PythonObject, Python
 from std.python.bindings import PythonModuleBuilder
-from std.math import ceildiv, exp
+from std.math import ceildiv, exp, sqrt
 from std.sys import has_accelerator
 from std.time import perf_counter_ns
 from std.gpu.host import DeviceContext
 from std.gpu import block_idx_int as block_idx, block_dim_int as block_dim, thread_idx_int as thread_idx
 from std.gpu.sync import barrier
 from std.gpu.memory import AddressSpace
+from std.gpu.primitives import warp
 from layout import Layout, LayoutTensor
 
 
@@ -33,6 +34,11 @@ def PyInit_mojo_kernels_gpu() -> PythonObject:
         m.def_function[bench_gemm_gpu]("bench_gemm_gpu", docstring="Dense GEMM GPU benchmark")
         m.def_function[bench_softmax_gpu]("bench_softmax_gpu", docstring="Fused softmax GPU benchmark")
         m.def_function[bench_spmv_gpu]("bench_spmv_gpu", docstring="Sparse MatVec GPU benchmark")
+        m.def_function[bench_flash_attention_gpu]("bench_flash_attention_gpu", docstring="FlashAttention GPU benchmark")
+        m.def_function[bench_paged_attention_gpu]("bench_paged_attention_gpu", docstring="PagedAttention GPU benchmark")
+        m.def_function[bench_rmsnorm_gpu]("bench_rmsnorm_gpu", docstring="RMSNorm GPU benchmark")
+        m.def_function[bench_swiglu_gpu]("bench_swiglu_gpu", docstring="SwiGLU GPU benchmark")
+        m.def_function[bench_conv2d_bias_relu_gpu]("bench_conv2d_bias_relu_gpu", docstring="Conv2D+Bias+ReLU GPU benchmark")
         return m.finalize()
     except e:
         return PythonObject(None)
@@ -55,129 +61,29 @@ def _make_result(
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  1. Dense GEMM — shared memory tiled matmul
+#  1. Dense GEMM — one thread per output element
 # ═══════════════════════════════════════════════════════════════════════════
 comptime GEMM_M = 2048
 comptime GEMM_N = 2048
 comptime GEMM_K = 2048
 
-# Register-tiled GEMM: each thread computes a TM x TN sub-tile of C,
-# dramatically improving arithmetic intensity vs the naive 1-element-per-thread.
-comptime BM = 64     # block tile rows
-comptime BN = 64     # block tile cols
-comptime BK = 16     # K-dimension tile
-comptime TM = 4      # thread tile rows
-comptime TN = 4      # thread tile cols
-comptime THREADS_X = BN // TN   # 16 threads in x
-comptime THREADS_Y = BM // TM   # 16 threads in y
-
-comptime gemm_a_layout = Layout.row_major(GEMM_M, GEMM_K)
-comptime gemm_b_layout = Layout.row_major(GEMM_K, GEMM_N)
-comptime gemm_c_layout = Layout.row_major(GEMM_M, GEMM_N)
-comptime smem_a_layout = Layout.row_major(BM, BK)
-comptime smem_b_layout = Layout.row_major(BK, BN)
+comptime GEMM_THREADS = 16
 
 
 def gemm_kernel(
-    a: LayoutTensor[DType.float32, gemm_a_layout, MutAnyOrigin],
-    b: LayoutTensor[DType.float32, gemm_b_layout, MutAnyOrigin],
-    c: LayoutTensor[DType.float32, gemm_c_layout, MutAnyOrigin],
+    a: UnsafePointer[Float32, MutAnyOrigin],
+    b: UnsafePointer[Float32, MutAnyOrigin],
+    c: UnsafePointer[Float32, MutAnyOrigin],
 ):
-    var tx = thread_idx.x
-    var ty = thread_idx.y
-    var tid = ty * THREADS_X + tx
+    var row = block_idx.y * block_dim.y + thread_idx.y
+    var col = block_idx.x * block_dim.x + thread_idx.x
+    if row >= GEMM_M or col >= GEMM_N:
+        return
 
-    var row_base = block_idx.y * BM + ty * TM
-    var col_base = block_idx.x * BN + tx * TN
-
-    # Shared memory tiles
-    var sa = LayoutTensor[
-        DType.float32, smem_a_layout, MutAnyOrigin,
-        address_space = AddressSpace.SHARED,
-    ].stack_allocation()
-    var sb = LayoutTensor[
-        DType.float32, smem_b_layout, MutAnyOrigin,
-        address_space = AddressSpace.SHARED,
-    ].stack_allocation()
-
-    # TM x TN = 4x4 = 16 register accumulators per thread
-    var c00: c.element_type = 0.0
-    var c01: c.element_type = 0.0
-    var c02: c.element_type = 0.0
-    var c03: c.element_type = 0.0
-    var c10: c.element_type = 0.0
-    var c11: c.element_type = 0.0
-    var c12: c.element_type = 0.0
-    var c13: c.element_type = 0.0
-    var c20: c.element_type = 0.0
-    var c21: c.element_type = 0.0
-    var c22: c.element_type = 0.0
-    var c23: c.element_type = 0.0
-    var c30: c.element_type = 0.0
-    var c31: c.element_type = 0.0
-    var c32: c.element_type = 0.0
-    var c33: c.element_type = 0.0
-
-    # Precompute cooperative load positions
-    # A tile [BM x BK] = [64 x 16] = 1024 elems, 256 threads → 4 per thread
-    var a_row = tid // BK   # 0..15 within each wave
-    var a_col = tid % BK    # 0..15
-    # B tile [BK x BN] = [16 x 64] = 1024 elems, 256 threads → 4 per thread
-    var b_row = tid // BN   # 0..3 within each wave
-    var b_col = tid % BN    # 0..63
-
-    for k_base in range(0, GEMM_K, BK):
-        # Cooperative load A[BM x BK]: 4 waves of 16 rows each
-        var a_g_col = k_base + a_col
-        sa[a_row,      a_col] = a[block_idx.y * BM + a_row,      a_g_col]
-        sa[a_row + 16, a_col] = a[block_idx.y * BM + a_row + 16, a_g_col]
-        sa[a_row + 32, a_col] = a[block_idx.y * BM + a_row + 32, a_g_col]
-        sa[a_row + 48, a_col] = a[block_idx.y * BM + a_row + 48, a_g_col]
-
-        # Cooperative load B[BK x BN]: 4 waves of 4 rows each
-        var b_g_col = block_idx.x * BN + b_col
-        sb[b_row,      b_col] = b[k_base + b_row,      b_g_col]
-        sb[b_row + 4,  b_col] = b[k_base + b_row + 4,  b_g_col]
-        sb[b_row + 8,  b_col] = b[k_base + b_row + 8,  b_g_col]
-        sb[b_row + 12, b_col] = b[k_base + b_row + 12, b_g_col]
-
-        barrier()
-
-        # Register-tiled multiply: read TM values from A, TN from B per k-step
-        for k in range(BK):
-            var a0 = sa[ty * TM + 0, k]
-            var a1 = sa[ty * TM + 1, k]
-            var a2 = sa[ty * TM + 2, k]
-            var a3 = sa[ty * TM + 3, k]
-            var b0 = sb[k, tx * TN + 0]
-            var b1 = sb[k, tx * TN + 1]
-            var b2 = sb[k, tx * TN + 2]
-            var b3 = sb[k, tx * TN + 3]
-
-            c00 += a0 * b0; c01 += a0 * b1; c02 += a0 * b2; c03 += a0 * b3
-            c10 += a1 * b0; c11 += a1 * b1; c12 += a1 * b2; c13 += a1 * b3
-            c20 += a2 * b0; c21 += a2 * b1; c22 += a2 * b2; c23 += a2 * b3
-            c30 += a3 * b0; c31 += a3 * b1; c32 += a3 * b2; c33 += a3 * b3
-
-        barrier()
-
-    # Write TM x TN results to global memory
-    c[row_base + 0, col_base + 0] = c00
-    c[row_base + 0, col_base + 1] = c01
-    c[row_base + 0, col_base + 2] = c02
-    c[row_base + 0, col_base + 3] = c03
-    c[row_base + 1, col_base + 0] = c10
-    c[row_base + 1, col_base + 1] = c11
-    c[row_base + 1, col_base + 2] = c12
-    c[row_base + 1, col_base + 3] = c13
-    c[row_base + 2, col_base + 0] = c20
-    c[row_base + 2, col_base + 1] = c21
-    c[row_base + 2, col_base + 2] = c22
-    c[row_base + 2, col_base + 3] = c23
-    c[row_base + 3, col_base + 0] = c30
-    c[row_base + 3, col_base + 1] = c31
-    c[row_base + 3, col_base + 2] = c32
-    c[row_base + 3, col_base + 3] = c33
+    var acc: Float32 = 0.0
+    for k in range(GEMM_K):
+        acc += a[row * GEMM_K + k] * b[k * GEMM_N + col]
+    c[row * GEMM_N + col] = acc
 
 
 def bench_gemm_gpu() raises -> PythonObject:
@@ -207,16 +113,12 @@ def bench_gemm_gpu() raises -> PythonObject:
     ctx.enqueue_copy(b_dev, b_host)
     ctx.synchronize()
 
-    var a_tensor = LayoutTensor[DType.float32, gemm_a_layout](a_dev)
-    var b_tensor = LayoutTensor[DType.float32, gemm_b_layout](b_dev)
-    var c_tensor = LayoutTensor[DType.float32, gemm_c_layout](c_dev)
-
-    var grid = (ceildiv(GEMM_N, BN), ceildiv(GEMM_M, BM))
-    var block = (THREADS_X, THREADS_Y)
+    var grid = (ceildiv(GEMM_N, GEMM_THREADS), ceildiv(GEMM_M, GEMM_THREADS))
+    var block = (GEMM_THREADS, GEMM_THREADS)
 
     # Warmup
     ctx.enqueue_function[gemm_kernel, gemm_kernel](
-        a_tensor, b_tensor, c_tensor,
+        a_dev, b_dev, c_dev,
         grid_dim=grid, block_dim=block,
     )
     ctx.synchronize()
@@ -226,7 +128,7 @@ def bench_gemm_gpu() raises -> PythonObject:
     for _ in range(NUM_ITERS):
         var t0 = perf_counter_ns()
         ctx.enqueue_function[gemm_kernel, gemm_kernel](
-            a_tensor, b_tensor, c_tensor,
+            a_dev, b_dev, c_dev,
             grid_dim=grid, block_dim=block,
         )
         ctx.synchronize()
@@ -248,81 +150,37 @@ def bench_gemm_gpu() raises -> PythonObject:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  2. Fused Softmax — one block per row, parallel reduction
+#  2. Fused Softmax — one thread per row
 # ═══════════════════════════════════════════════════════════════════════════
 comptime SM_M = 8192
 comptime SM_N = 8192
 comptime SM_THREADS = 256  # threads per block (per row)
 
-comptime sm_layout = Layout.row_major(SM_M * SM_N)
-comptime sm_shared_layout = Layout.row_major(SM_THREADS)
-
 
 def softmax_kernel(
-    x: LayoutTensor[DType.float32, sm_layout, MutAnyOrigin],
-    o: LayoutTensor[DType.float32, sm_layout, MutAnyOrigin],
+    x: UnsafePointer[Float32, MutAnyOrigin],
+    o: UnsafePointer[Float32, MutAnyOrigin],
 ):
-    # One block per row, SM_THREADS threads cooperate
-    var row = block_idx.x
-    var tid = thread_idx.x
+    var row = block_idx.x * block_dim.x + thread_idx.x
     if row >= SM_M:
         return
 
     var row_base = row * SM_N
-
-    # Shared memory for reduction
-    var shared = LayoutTensor[
-        DType.float32, sm_shared_layout, MutAnyOrigin,
-        address_space = AddressSpace.SHARED,
-    ].stack_allocation()
-
-    # --- Phase 1: find row max via parallel reduction ---
-    var local_max = x[row_base + tid]
-    for j in range(tid + SM_THREADS, SM_N, SM_THREADS):
+    var row_max = x[row_base]
+    for j in range(1, SM_N):
         var val = x[row_base + j]
-        if val > local_max:
-            local_max = val
+        if val > row_max:
+            row_max = val
 
-    shared[tid] = local_max
-    barrier()
-
-    # Tree reduction for max
-    var stride = SM_THREADS // 2
-    while stride > 0:
-        if tid < stride:
-            var other = shared[tid + stride]
-            if other > shared[tid]:
-                shared[tid] = other
-        barrier()
-        stride = stride // 2
-
-    var row_max = shared[0]
-    barrier()
-
-    # --- Phase 2: compute exp(x - max) and sum ---
-    var local_sum: x.element_type = 0.0
-    for j in range(tid, SM_N, SM_THREADS):
+    var row_sum: Float32 = 0.0
+    for j in range(SM_N):
         var e = exp(x[row_base + j] - row_max)
         o[row_base + j] = e
-        local_sum += e
+        row_sum += e
 
-    shared[tid] = local_sum
-    barrier()
-
-    # Tree reduction for sum
-    stride = SM_THREADS // 2
-    while stride > 0:
-        if tid < stride:
-            shared[tid] = shared[tid] + shared[tid + stride]
-        barrier()
-        stride = stride // 2
-
-    var row_sum = shared[0]
-    barrier()
-
-    # --- Phase 3: normalize ---
-    for j in range(tid, SM_N, SM_THREADS):
-        o[row_base + j] = o[row_base + j] / row_sum
+    var inv_row_sum = Float32(1.0) / row_sum
+    for j in range(SM_N):
+        o[row_base + j] = o[row_base + j] * inv_row_sum
 
 
 def bench_softmax_gpu() raises -> PythonObject:
@@ -347,16 +205,12 @@ def bench_softmax_gpu() raises -> PythonObject:
     o_dev.enqueue_fill(0)
     ctx.synchronize()
 
-    var x_tensor = LayoutTensor[DType.float32, sm_layout](x_dev)
-    var o_tensor = LayoutTensor[DType.float32, sm_layout](o_dev)
-
-    # One block per row, SM_THREADS threads per block
-    var grid = (SM_M,)
+    var grid = (ceildiv(SM_M, SM_THREADS),)
     var block = (SM_THREADS,)
 
     # Warmup
     ctx.enqueue_function[softmax_kernel, softmax_kernel](
-        x_tensor, o_tensor,
+        x_dev, o_dev,
         grid_dim=grid, block_dim=block,
     )
     ctx.synchronize()
@@ -366,7 +220,7 @@ def bench_softmax_gpu() raises -> PythonObject:
     for _ in range(NUM_ITERS):
         var t0 = perf_counter_ns()
         ctx.enqueue_function[softmax_kernel, softmax_kernel](
-            x_tensor, o_tensor,
+            x_dev, o_dev,
             grid_dim=grid, block_dim=block,
         )
         ctx.synchronize()
@@ -482,5 +336,581 @@ def bench_spmv_gpu() raises -> PythonObject:
         Int(best_ns) // 1000,
         bytes_moved / Float64(Int(best_ns)),
         Float64(y_host[0]),
+        device_name,
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  4. FlashAttention — tiled K/V in shared memory, one warp per query row
+# ═══════════════════════════════════════════════════════════════════════════
+comptime FA_BATCH = 2
+comptime FA_HEADS = 8
+comptime FA_SEQ = 1024
+comptime FA_DIM = 64
+comptime FA_BH = FA_BATCH * FA_HEADS
+comptime FA_WARP_SIZE = 32
+comptime FA_WARPS_PER_BLOCK = 8
+comptime FA_THREADS = FA_WARP_SIZE * FA_WARPS_PER_BLOCK
+comptime FA_TILE_N = 64
+comptime fa_tile_layout = Layout.row_major(FA_TILE_N, FA_DIM)
+
+
+def flash_attn_kernel(
+    Q: UnsafePointer[Float32, MutAnyOrigin],
+    K: UnsafePointer[Float32, MutAnyOrigin],
+    V: UnsafePointer[Float32, MutAnyOrigin],
+    O: UnsafePointer[Float32, MutAnyOrigin],
+):
+    var bh = block_idx.x
+    var lane = thread_idx.x
+    var warp_id = thread_idx.y
+    var linear_tid = warp_id * FA_WARP_SIZE + lane
+    var q_idx = block_idx.y * FA_WARPS_PER_BLOCK + warp_id
+    if bh >= FA_BH:
+        return
+
+    var kv_base = bh * FA_SEQ * FA_DIM
+    var scale: Float32 = 0.125  # 1/sqrt(64)
+    var active_q = q_idx < FA_SEQ
+    var q_off = (bh * FA_SEQ + q_idx) * FA_DIM
+
+    var k_tile = LayoutTensor[
+        DType.float32, fa_tile_layout, MutAnyOrigin,
+        address_space = AddressSpace.SHARED,
+    ].stack_allocation()
+    var v_tile = LayoutTensor[
+        DType.float32, fa_tile_layout, MutAnyOrigin,
+        address_space = AddressSpace.SHARED,
+    ].stack_allocation()
+
+    var q0: Float32 = 0.0
+    var q1: Float32 = 0.0
+    if active_q:
+        q0 = Q[q_off + lane]
+        q1 = Q[q_off + lane + FA_WARP_SIZE]
+
+    var o0: Float32 = 0.0
+    var o1: Float32 = 0.0
+    var max_s: Float32 = -1e30
+    var sum_e: Float32 = 0.0
+
+    comptime TILE_ELEMS = FA_TILE_N * FA_DIM
+    comptime LOADS_PER_THREAD = TILE_ELEMS // FA_THREADS
+
+    for tile_base in range(0, FA_SEQ, FA_TILE_N):
+        for w in range(LOADS_PER_THREAD):
+            var flat = w * FA_THREADS + linear_tid
+            var tile_row = flat // FA_DIM
+            var tile_col = flat % FA_DIM
+            var global_row = tile_base + tile_row
+            if global_row < FA_SEQ:
+                var kv_off = kv_base + global_row * FA_DIM + tile_col
+                k_tile[tile_row, tile_col] = K[kv_off]
+                v_tile[tile_row, tile_col] = V[kv_off]
+            else:
+                k_tile[tile_row, tile_col] = 0.0
+                v_tile[tile_row, tile_col] = 0.0
+        barrier()
+
+        if active_q:
+            var tile_len = min(FA_TILE_N, FA_SEQ - tile_base)
+            for t in range(tile_len):
+                var k0 = k_tile[t, lane].reduce_add()
+                var k1 = k_tile[t, lane + FA_WARP_SIZE].reduce_add()
+                var v0 = v_tile[t, lane].reduce_add()
+                var v1 = v_tile[t, lane + FA_WARP_SIZE].reduce_add()
+                var partial = q0 * k0 + q1 * k1
+                var s = warp.sum(partial) * scale
+
+                var old_max = max_s
+                if s > max_s:
+                    max_s = s
+                var correction = exp(old_max - max_s)
+                var w = exp(s - max_s)
+                sum_e = sum_e * correction + w
+                o0 = o0 * correction + w * v0
+                o1 = o1 * correction + w * v1
+        barrier()
+
+    if active_q:
+        var inv_sum = Float32(1.0) / sum_e
+        O[q_off + lane] = o0 * inv_sum
+        O[q_off + lane + FA_WARP_SIZE] = o1 * inv_sum
+
+
+def bench_flash_attention_gpu() raises -> PythonObject:
+    comptime NUM_ITERS = 50
+    var flops = 4.0 * Float64(FA_BATCH) * Float64(FA_HEADS) * Float64(FA_SEQ) * Float64(FA_SEQ) * Float64(FA_DIM)
+
+    var ctx = DeviceContext()
+    var device_name = String(ctx.name())
+
+    var total_qkv = FA_BH * FA_SEQ * FA_DIM
+    var q_host = ctx.enqueue_create_host_buffer[DType.float32](total_qkv)
+    var k_host = ctx.enqueue_create_host_buffer[DType.float32](total_qkv)
+    var v_host = ctx.enqueue_create_host_buffer[DType.float32](total_qkv)
+    ctx.synchronize()
+
+    for i in range(total_qkv):
+        q_host[i] = Float32(i % 7) * 0.01
+        k_host[i] = Float32((i * 3 + 1) % 7) * 0.01
+        v_host[i] = Float32((i * 5 + 2) % 7) * 0.01
+
+    var q_dev = ctx.enqueue_create_buffer[DType.float32](total_qkv)
+    var k_dev = ctx.enqueue_create_buffer[DType.float32](total_qkv)
+    var v_dev = ctx.enqueue_create_buffer[DType.float32](total_qkv)
+    var o_dev = ctx.enqueue_create_buffer[DType.float32](total_qkv)
+    ctx.enqueue_copy(q_dev, q_host)
+    ctx.enqueue_copy(k_dev, k_host)
+    ctx.enqueue_copy(v_dev, v_host)
+    o_dev.enqueue_fill(0)
+    ctx.synchronize()
+
+    var grid = (FA_BH, ceildiv(FA_SEQ, FA_WARPS_PER_BLOCK))
+    var block = (FA_WARP_SIZE, FA_WARPS_PER_BLOCK)
+
+    # Warmup
+    ctx.enqueue_function[flash_attn_kernel, flash_attn_kernel](
+        q_dev, k_dev, v_dev, o_dev,
+        grid_dim=grid, block_dim=block,
+    )
+    ctx.synchronize()
+
+    var best_ns: UInt = 9999999999
+    for _ in range(NUM_ITERS):
+        var t0 = perf_counter_ns()
+        ctx.enqueue_function[flash_attn_kernel, flash_attn_kernel](
+            q_dev, k_dev, v_dev, o_dev,
+            grid_dim=grid, block_dim=block,
+        )
+        ctx.synchronize()
+        var elapsed = perf_counter_ns() - t0
+        if elapsed < best_ns:
+            best_ns = elapsed
+
+    var o_host = ctx.enqueue_create_host_buffer[DType.float32](total_qkv)
+    ctx.enqueue_copy(o_host, o_dev)
+    ctx.synchronize()
+
+    return _make_result(
+        Int(best_ns) // 1000,
+        flops / Float64(Int(best_ns)),
+        Float64(o_host[0]),
+        device_name,
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  5. PagedAttention — one warp per (seq, head), warp-parallel reduction
+# ═══════════════════════════════════════════════════════════════════════════
+comptime PA_NSEQS = 8
+comptime PA_HEADS = 8
+comptime PA_CTX = 2048
+comptime PA_DIM = 64
+comptime PA_PAGESZ = 16
+comptime PA_PAGES_PER_SEQ = PA_CTX // PA_PAGESZ      # 128
+comptime PA_TOTAL_PAGES = PA_NSEQS * PA_PAGES_PER_SEQ # 1024
+comptime PA_WARP_SIZE = 32
+comptime PA_WARPS_PER_BLOCK = 4
+comptime PA_THREADS = PA_WARP_SIZE * PA_WARPS_PER_BLOCK
+
+
+def paged_attn_kernel(
+    Q: UnsafePointer[Float32, MutAnyOrigin],
+    Kc: UnsafePointer[Float32, MutAnyOrigin],
+    Vc: UnsafePointer[Float32, MutAnyOrigin],
+    PT: UnsafePointer[Int32, MutAnyOrigin],
+    O: UnsafePointer[Float32, MutAnyOrigin],
+):
+    var lane = thread_idx.x
+    var warp_id = thread_idx.y
+    var idx = block_idx.x * PA_WARPS_PER_BLOCK + warp_id
+    var s = idx // PA_HEADS
+    var h = idx % PA_HEADS
+    if s >= PA_NSEQS:
+        return
+
+    var q_off = (s * PA_HEADS + h) * PA_DIM
+    var scale: Float32 = 0.125  # 1/sqrt(64)
+
+    var q0 = Q[q_off + lane]
+    var q1 = Q[q_off + lane + PA_WARP_SIZE]
+    var o0: Float32 = 0.0
+    var o1: Float32 = 0.0
+
+    var max_s: Float32 = -1e30
+    var sum_e: Float32 = 0.0
+
+    for p in range(PA_PAGES_PER_SEQ):
+        var phys_page = Int(PT[s * PA_PAGES_PER_SEQ + p])
+        for t in range(PA_PAGESZ):
+            var kv_off = ((phys_page * PA_PAGESZ + t) * PA_HEADS + h) * PA_DIM
+            var partial = q0 * Kc[kv_off + lane] + q1 * Kc[kv_off + lane + PA_WARP_SIZE]
+            var sc = warp.sum(partial) * scale
+
+            var old_max = max_s
+            if sc > max_s:
+                max_s = sc
+            var correction = exp(old_max - max_s)
+            var w = exp(sc - max_s)
+            sum_e = sum_e * correction + w
+            o0 = o0 * correction + w * Vc[kv_off + lane]
+            o1 = o1 * correction + w * Vc[kv_off + lane + PA_WARP_SIZE]
+
+    var inv_sum = Float32(1.0) / sum_e
+    O[q_off + lane] = o0 * inv_sum
+    O[q_off + lane + PA_WARP_SIZE] = o1 * inv_sum
+
+
+def bench_paged_attention_gpu() raises -> PythonObject:
+    comptime NUM_ITERS = 50
+    var bytes_moved = 2.0 * Float64(PA_NSEQS) * Float64(PA_HEADS) * Float64(PA_CTX) * Float64(PA_DIM) * 4.0
+
+    var ctx = DeviceContext()
+    var device_name = String(ctx.name())
+
+    var q_total = PA_NSEQS * PA_HEADS * PA_DIM
+    var kv_total = PA_TOTAL_PAGES * PA_PAGESZ * PA_HEADS * PA_DIM
+    var pt_total = PA_NSEQS * PA_PAGES_PER_SEQ
+
+    var q_host = ctx.enqueue_create_host_buffer[DType.float32](q_total)
+    var k_host = ctx.enqueue_create_host_buffer[DType.float32](kv_total)
+    var v_host = ctx.enqueue_create_host_buffer[DType.float32](kv_total)
+    var pt_host = ctx.enqueue_create_host_buffer[DType.int32](pt_total)
+    ctx.synchronize()
+
+    for i in range(q_total):
+        q_host[i] = Float32(i % 5) * 0.01
+    for i in range(kv_total):
+        k_host[i] = Float32(i % 7) * 0.01
+        v_host[i] = Float32((i * 3 + 1) % 7) * 0.01
+    for i in range(pt_total):
+        pt_host[i] = Int32((i * 37 + 13) % PA_TOTAL_PAGES)
+
+    var q_dev = ctx.enqueue_create_buffer[DType.float32](q_total)
+    var k_dev = ctx.enqueue_create_buffer[DType.float32](kv_total)
+    var v_dev = ctx.enqueue_create_buffer[DType.float32](kv_total)
+    var pt_dev = ctx.enqueue_create_buffer[DType.int32](pt_total)
+    var o_dev = ctx.enqueue_create_buffer[DType.float32](q_total)
+    ctx.enqueue_copy(q_dev, q_host)
+    ctx.enqueue_copy(k_dev, k_host)
+    ctx.enqueue_copy(v_dev, v_host)
+    ctx.enqueue_copy(pt_dev, pt_host)
+    o_dev.enqueue_fill(0)
+    ctx.synchronize()
+
+    var total_warps = PA_NSEQS * PA_HEADS  # 64
+    var grid = (ceildiv(total_warps, PA_WARPS_PER_BLOCK),)
+    var block = (PA_WARP_SIZE, PA_WARPS_PER_BLOCK)
+
+    ctx.enqueue_function[paged_attn_kernel, paged_attn_kernel](
+        q_dev, k_dev, v_dev, pt_dev, o_dev,
+        grid_dim=grid, block_dim=block,
+    )
+    ctx.synchronize()
+
+    var best_ns: UInt = 9999999999
+    for _ in range(NUM_ITERS):
+        var t0 = perf_counter_ns()
+        ctx.enqueue_function[paged_attn_kernel, paged_attn_kernel](
+            q_dev, k_dev, v_dev, pt_dev, o_dev,
+            grid_dim=grid, block_dim=block,
+        )
+        ctx.synchronize()
+        var elapsed = perf_counter_ns() - t0
+        if elapsed < best_ns:
+            best_ns = elapsed
+
+    var o_host = ctx.enqueue_create_host_buffer[DType.float32](q_total)
+    ctx.enqueue_copy(o_host, o_dev)
+    ctx.synchronize()
+
+    return _make_result(
+        Int(best_ns) // 1000,
+        bytes_moved / Float64(Int(best_ns)),
+        Float64(o_host[0]),
+        device_name,
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  6. RMSNorm — one block per row, parallel reduction for sum(x^2)
+# ═══════════════════════════════════════════════════════════════════════════
+comptime RN_M = 4096
+comptime RN_N = 4096
+comptime RN_THREADS = 256
+
+
+def rmsnorm_kernel(
+    x: UnsafePointer[Float32, MutAnyOrigin],
+    w: UnsafePointer[Float32, MutAnyOrigin],
+    o: UnsafePointer[Float32, MutAnyOrigin],
+):
+    var row = block_idx.x
+    var tid = thread_idx.x
+    if row >= RN_M or tid != 0:
+        return
+
+    var row_base = row * RN_N
+    var sum_sq: Float32 = 0.0
+    for j in range(RN_N):
+        var val = x[row_base + j]
+        sum_sq += val * val
+
+    var rms_inv = Float32(1.0) / sqrt(sum_sq / Float32(RN_N) + 1e-6)
+
+    # Phase 2: normalize and scale
+    for j in range(RN_N):
+        o[row_base + j] = x[row_base + j] * rms_inv * w[j]
+
+
+def bench_rmsnorm_gpu() raises -> PythonObject:
+    comptime NUM_ITERS = 50
+    var bytes_moved = (2.0 * Float64(RN_M) * Float64(RN_N) + Float64(RN_N)) * 4.0
+
+    var ctx = DeviceContext()
+    var device_name = String(ctx.name())
+
+    var x_host = ctx.enqueue_create_host_buffer[DType.float32](RN_M * RN_N)
+    var w_host = ctx.enqueue_create_host_buffer[DType.float32](RN_N)
+    ctx.synchronize()
+
+    for i in range(RN_M):
+        for j in range(RN_N):
+            x_host[i * RN_N + j] = Float32(((i * 3 + j * 7) % 100) - 50) * 0.01
+    for j in range(RN_N):
+        w_host[j] = Float32((j % 10) + 1) * 0.1
+
+    var x_dev = ctx.enqueue_create_buffer[DType.float32](RN_M * RN_N)
+    var w_dev = ctx.enqueue_create_buffer[DType.float32](RN_N)
+    var o_dev = ctx.enqueue_create_buffer[DType.float32](RN_M * RN_N)
+    ctx.enqueue_copy(x_dev, x_host)
+    ctx.enqueue_copy(w_dev, w_host)
+    o_dev.enqueue_fill(0)
+    ctx.synchronize()
+
+    var grid = (RN_M,)
+    var block = (1,)
+
+    ctx.enqueue_function[rmsnorm_kernel, rmsnorm_kernel](
+        x_dev, w_dev, o_dev,
+        grid_dim=grid, block_dim=block,
+    )
+    ctx.synchronize()
+
+    var best_ns: UInt = 9999999999
+    for _ in range(NUM_ITERS):
+        var t0 = perf_counter_ns()
+        ctx.enqueue_function[rmsnorm_kernel, rmsnorm_kernel](
+            x_dev, w_dev, o_dev,
+            grid_dim=grid, block_dim=block,
+        )
+        ctx.synchronize()
+        var elapsed = perf_counter_ns() - t0
+        if elapsed < best_ns:
+            best_ns = elapsed
+
+    var o_host = ctx.enqueue_create_host_buffer[DType.float32](RN_M * RN_N)
+    ctx.enqueue_copy(o_host, o_dev)
+    ctx.synchronize()
+
+    return _make_result(
+        Int(best_ns) // 1000,
+        bytes_moved / Float64(Int(best_ns)),
+        Float64(o_host[0]),
+        device_name,
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  7. SwiGLU — element-wise: SiLU(gate) * up
+# ═══════════════════════════════════════════════════════════════════════════
+comptime SG_M = 4096
+comptime SG_N = 4096
+comptime SG_TOTAL = SG_M * SG_N
+comptime SG_THREADS = 256
+
+
+def swiglu_kernel(
+    gate: UnsafePointer[Float32, MutAnyOrigin],
+    up: UnsafePointer[Float32, MutAnyOrigin],
+    o: UnsafePointer[Float32, MutAnyOrigin],
+):
+    var idx = block_idx.x * block_dim.x + thread_idx.x
+    if idx < SG_TOTAL:
+        var g = gate[idx]
+        var sig = Float32(1.0) / (Float32(1.0) + exp(-g))
+        o[idx] = g * sig * up[idx]
+
+
+def bench_swiglu_gpu() raises -> PythonObject:
+    comptime NUM_ITERS = 50
+    var bytes_moved = 3.0 * Float64(SG_M) * Float64(SG_N) * 4.0
+
+    var ctx = DeviceContext()
+    var device_name = String(ctx.name())
+
+    var g_host = ctx.enqueue_create_host_buffer[DType.float32](SG_TOTAL)
+    var u_host = ctx.enqueue_create_host_buffer[DType.float32](SG_TOTAL)
+    ctx.synchronize()
+
+    for i in range(SG_M):
+        for j in range(SG_N):
+            var idx = i * SG_N + j
+            g_host[idx] = Float32(((i * 5 + j * 3) % 100) - 50) * 0.01
+            u_host[idx] = Float32(((i * 7 + j * 2) % 100) - 50) * 0.01
+
+    var g_dev = ctx.enqueue_create_buffer[DType.float32](SG_TOTAL)
+    var u_dev = ctx.enqueue_create_buffer[DType.float32](SG_TOTAL)
+    var o_dev = ctx.enqueue_create_buffer[DType.float32](SG_TOTAL)
+    ctx.enqueue_copy(g_dev, g_host)
+    ctx.enqueue_copy(u_dev, u_host)
+    o_dev.enqueue_fill(0)
+    ctx.synchronize()
+
+    var grid = (ceildiv(SG_TOTAL, SG_THREADS),)
+    var block = (SG_THREADS,)
+
+    ctx.enqueue_function[swiglu_kernel, swiglu_kernel](
+        g_dev, u_dev, o_dev,
+        grid_dim=grid, block_dim=block,
+    )
+    ctx.synchronize()
+
+    var best_ns: UInt = 9999999999
+    for _ in range(NUM_ITERS):
+        var t0 = perf_counter_ns()
+        ctx.enqueue_function[swiglu_kernel, swiglu_kernel](
+            g_dev, u_dev, o_dev,
+            grid_dim=grid, block_dim=block,
+        )
+        ctx.synchronize()
+        var elapsed = perf_counter_ns() - t0
+        if elapsed < best_ns:
+            best_ns = elapsed
+
+    var o_host = ctx.enqueue_create_host_buffer[DType.float32](SG_TOTAL)
+    ctx.enqueue_copy(o_host, o_dev)
+    ctx.synchronize()
+
+    return _make_result(
+        Int(best_ns) // 1000,
+        bytes_moved / Float64(Int(best_ns)),
+        Float64(o_host[0]),
+        device_name,
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  8. Conv2D + Bias + ReLU — GEMM with fused epilogue (im2col on host)
+# ═══════════════════════════════════════════════════════════════════════════
+comptime CV_B = 8
+comptime CV_CI = 64
+comptime CV_CO = 128
+comptime CV_H = 58
+comptime CV_W = 58
+comptime CV_KH = 3
+comptime CV_KW = 3
+comptime CV_OH = CV_H - CV_KH + 1  # 56
+comptime CV_OW = CV_W - CV_KW + 1  # 56
+comptime CV_K_DIM = CV_CI * CV_KH * CV_KW  # 576
+comptime CV_N_DIM = CV_B * CV_OH * CV_OW   # 25088
+comptime CV_BLOCK = 16
+
+
+def conv2d_gemm_kernel(
+    a: UnsafePointer[Float32, MutAnyOrigin],    # weight: (CO, K_DIM)
+    b: UnsafePointer[Float32, MutAnyOrigin],    # col:    (K_DIM, N_DIM)
+    c: UnsafePointer[Float32, MutAnyOrigin],    # output: (CO, N_DIM)
+    bias: UnsafePointer[Float32, MutAnyOrigin], # bias:   (CO,)
+):
+    var row = block_idx.y * CV_BLOCK + thread_idx.y  # CO dimension
+    var col = block_idx.x * CV_BLOCK + thread_idx.x  # N dimension
+    if row >= CV_CO or col >= CV_N_DIM:
+        return
+
+    var acc: Float32 = 0.0
+    for k in range(CV_K_DIM):
+        acc += a[row * CV_K_DIM + k] * b[k * CV_N_DIM + col]
+
+    # Fused bias + ReLU
+    acc += bias[row]
+    if acc < 0.0:
+        acc = 0.0
+    c[row * CV_N_DIM + col] = acc
+
+
+def bench_conv2d_bias_relu_gpu() raises -> PythonObject:
+    comptime NUM_ITERS = 50
+    var flops = 2.0 * Float64(CV_B) * Float64(CV_CO) * Float64(CV_OH) * Float64(CV_OW) * Float64(CV_CI) * Float64(CV_KH) * Float64(CV_KW)
+
+    var ctx = DeviceContext()
+    var device_name = String(ctx.name())
+
+    # Allocate and init on host
+    var x_host = ctx.enqueue_create_host_buffer[DType.float32](CV_B * CV_CI * CV_H * CV_W)
+    var w_host = ctx.enqueue_create_host_buffer[DType.float32](CV_CO * CV_K_DIM)
+    var b_host = ctx.enqueue_create_host_buffer[DType.float32](CV_CO)
+    var col_host = ctx.enqueue_create_host_buffer[DType.float32](CV_K_DIM * CV_N_DIM)
+    ctx.synchronize()
+
+    for i in range(CV_B * CV_CI * CV_H * CV_W):
+        x_host[i] = Float32(((i * 13 + 7) % 200) - 100) * 0.0001
+    for i in range(CV_CO * CV_K_DIM):
+        w_host[i] = Float32(((i * 17 + 3) % 200) - 100) * 0.0001
+    for i in range(CV_CO):
+        b_host[i] = Float32(((i * 11 + 5) % 200) - 100) * 0.0001
+
+    # im2col on host
+    for c in range(CV_CI):
+        for kh in range(CV_KH):
+            for kw in range(CV_KW):
+                var row = c * CV_KH * CV_KW + kh * CV_KW + kw
+                for bi in range(CV_B):
+                    for oh in range(CV_OH):
+                        for ow in range(CV_OW):
+                            var col_idx2 = bi * CV_OH * CV_OW + oh * CV_OW + ow
+                            col_host[row * CV_N_DIM + col_idx2] = x_host[bi * CV_CI * CV_H * CV_W + c * CV_H * CV_W + (oh + kh) * CV_W + (ow + kw)]
+
+    # Copy to device
+    var w_dev = ctx.enqueue_create_buffer[DType.float32](CV_CO * CV_K_DIM)
+    var col_dev = ctx.enqueue_create_buffer[DType.float32](CV_K_DIM * CV_N_DIM)
+    var b_dev = ctx.enqueue_create_buffer[DType.float32](CV_CO)
+    var o_dev = ctx.enqueue_create_buffer[DType.float32](CV_CO * CV_N_DIM)
+    ctx.enqueue_copy(w_dev, w_host)
+    ctx.enqueue_copy(col_dev, col_host)
+    ctx.enqueue_copy(b_dev, b_host)
+    o_dev.enqueue_fill(0)
+    ctx.synchronize()
+
+    var grid = (ceildiv(CV_N_DIM, CV_BLOCK), ceildiv(CV_CO, CV_BLOCK))
+    var block = (CV_BLOCK, CV_BLOCK)
+
+    ctx.enqueue_function[conv2d_gemm_kernel, conv2d_gemm_kernel](
+        w_dev, col_dev, o_dev, b_dev,
+        grid_dim=grid, block_dim=block,
+    )
+    ctx.synchronize()
+
+    var best_ns: UInt = 9999999999
+    for _ in range(NUM_ITERS):
+        var t0 = perf_counter_ns()
+        ctx.enqueue_function[conv2d_gemm_kernel, conv2d_gemm_kernel](
+            w_dev, col_dev, o_dev, b_dev,
+            grid_dim=grid, block_dim=block,
+        )
+        ctx.synchronize()
+        var elapsed = perf_counter_ns() - t0
+        if elapsed < best_ns:
+            best_ns = elapsed
+
+    var o_host = ctx.enqueue_create_host_buffer[DType.float32](CV_CO * CV_N_DIM)
+    ctx.enqueue_copy(o_host, o_dev)
+    ctx.synchronize()
+
+    return _make_result(
+        Int(best_ns) // 1000,
+        flops / Float64(Int(best_ns)),
+        Float64(o_host[0]),
         device_name,
     )

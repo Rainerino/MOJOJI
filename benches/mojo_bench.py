@@ -135,6 +135,74 @@ class MojoCPUBench(BenchmarkSuite):
             check=float(r["check"]),
         )
 
+    def flash_attention(self, Q, K, V, batch, heads, seq_len, head_dim, num_iters) -> BenchmarkResult | None:
+        k = _get_cpu_kernels()
+        if k is None:
+            return None
+        r = k.bench_flash_attention()
+        return BenchmarkResult(
+            framework="Mojo CPU",
+            device=f"(SIMD={r['simd_width']}, {r['cores']} cores)",
+            time_us=float(r["time_us"]),
+            metric=float(r["metric"]),
+            check=float(r["check"]),
+        )
+
+    def paged_attention(self, Q, K_cache, V_cache, page_table,
+                        num_seqs, heads, context_len, head_dim, page_size,
+                        num_iters) -> BenchmarkResult | None:
+        k = _get_cpu_kernels()
+        if k is None:
+            return None
+        r = k.bench_paged_attention()
+        return BenchmarkResult(
+            framework="Mojo CPU",
+            device=f"({r['cores']} cores)",
+            time_us=float(r["time_us"]),
+            metric=float(r["metric"]),
+            check=float(r["check"]),
+        )
+
+    def rmsnorm(self, X, weight, M, N, num_iters) -> BenchmarkResult | None:
+        k = _get_cpu_kernels()
+        if k is None:
+            return None
+        r = k.bench_rmsnorm()
+        return BenchmarkResult(
+            framework="Mojo CPU",
+            device=f"(SIMD={r['simd_width']}, {r['cores']} cores)",
+            time_us=float(r["time_us"]),
+            metric=float(r["metric"]),
+            check=float(r["check"]),
+        )
+
+    def swiglu(self, gate, up, M, N, num_iters) -> BenchmarkResult | None:
+        k = _get_cpu_kernels()
+        if k is None:
+            return None
+        r = k.bench_swiglu()
+        return BenchmarkResult(
+            framework="Mojo CPU",
+            device=f"(SIMD={r['simd_width']}, {r['cores']} cores)",
+            time_us=float(r["time_us"]),
+            metric=float(r["metric"]),
+            check=float(r["check"]),
+        )
+
+    def conv2d_bias_relu(self, X, W, bias, batch, in_ch, out_ch,
+                         H, W_dim, kH, kW, num_iters) -> BenchmarkResult | None:
+        k = _get_cpu_kernels()
+        if k is None:
+            return None
+        r = k.bench_conv2d_bias_relu()
+        return BenchmarkResult(
+            framework="Mojo CPU",
+            device=f"(SIMD={r['simd_width']}, {r['cores']} cores)",
+            time_us=float(r["time_us"]),
+            metric=float(r["metric"]),
+            check=float(r["check"]),
+        )
+
 
 # ── Mojo GPU Benchmark ───────────────────────────────────────────────────
 
@@ -177,6 +245,85 @@ class MojoGPUBench(BenchmarkSuite):
             return None
         r = k.bench_spmv_gpu()
         vram_mb = ((N + 1) * 4 + nnz * 4 + nnz * 4 + N * 4 + N * 4) / (1024 ** 2)
+        return BenchmarkResult(
+            framework="Mojo GPU",
+            device=f"({r['device_name']})",
+            time_us=float(r["time_us"]),
+            metric=float(r["metric"]),
+            check=float(r["check"]),
+            vram_mb=vram_mb,
+        )
+
+    def flash_attention(self, Q, K, V, batch, heads, seq_len, head_dim, num_iters) -> BenchmarkResult | None:
+        k = _get_gpu_kernels()
+        if k is None:
+            return None
+        r = k.bench_flash_attention_gpu()
+        vram_mb = 4 * batch * heads * seq_len * head_dim * 4 / (1024 ** 2)
+        return BenchmarkResult(
+            framework="Mojo GPU",
+            device=f"({r['device_name']})",
+            time_us=float(r["time_us"]),
+            metric=float(r["metric"]),
+            check=float(r["check"]),
+            vram_mb=vram_mb,
+        )
+
+    def paged_attention(self, Q, K_cache, V_cache, page_table,
+                        num_seqs, heads, context_len, head_dim, page_size,
+                        num_iters) -> BenchmarkResult | None:
+        k = _get_gpu_kernels()
+        if k is None:
+            return None
+        r = k.bench_paged_attention_gpu()
+        vram_mb = 2 * num_seqs * heads * context_len * head_dim * 4 / (1024 ** 2)
+        return BenchmarkResult(
+            framework="Mojo GPU",
+            device=f"({r['device_name']})",
+            time_us=float(r["time_us"]),
+            metric=float(r["metric"]),
+            check=float(r["check"]),
+            vram_mb=vram_mb,
+        )
+
+    def rmsnorm(self, X, weight, M, N, num_iters) -> BenchmarkResult | None:
+        k = _get_gpu_kernels()
+        if k is None:
+            return None
+        r = k.bench_rmsnorm_gpu()
+        vram_mb = (2 * M * N + N) * 4 / (1024 ** 2)
+        return BenchmarkResult(
+            framework="Mojo GPU",
+            device=f"({r['device_name']})",
+            time_us=float(r["time_us"]),
+            metric=float(r["metric"]),
+            check=float(r["check"]),
+            vram_mb=vram_mb,
+        )
+
+    def swiglu(self, gate, up, M, N, num_iters) -> BenchmarkResult | None:
+        k = _get_gpu_kernels()
+        if k is None:
+            return None
+        r = k.bench_swiglu_gpu()
+        vram_mb = 3 * M * N * 4 / (1024 ** 2)
+        return BenchmarkResult(
+            framework="Mojo GPU",
+            device=f"({r['device_name']})",
+            time_us=float(r["time_us"]),
+            metric=float(r["metric"]),
+            check=float(r["check"]),
+            vram_mb=vram_mb,
+        )
+
+    def conv2d_bias_relu(self, X, W, bias, batch, in_ch, out_ch,
+                         H, W_dim, kH, kW, num_iters) -> BenchmarkResult | None:
+        k = _get_gpu_kernels()
+        if k is None:
+            return None
+        r = k.bench_conv2d_bias_relu_gpu()
+        out_H, out_W = H - kH + 1, W_dim - kW + 1
+        vram_mb = (batch * in_ch * H * W_dim + out_ch * in_ch * kH * kW + out_ch + batch * out_ch * out_H * out_W) * 4 / (1024 ** 2)
         return BenchmarkResult(
             framework="Mojo GPU",
             device=f"({r['device_name']})",
